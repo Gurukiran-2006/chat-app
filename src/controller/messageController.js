@@ -5,7 +5,7 @@ const Conversation = require("../models/Conversation");
 const Message = require("../models/Message");
 const Scan = require("../models/Scan");
 const { streamChat } = require("../services/ollama");
-const { scanText } = require("../services/guard");
+const { scanText, scanOutput } = require("../services/guard");
 const guardConfig = require("../config/guardConfig");
 
 const MAX_CONTENT = 4000;
@@ -42,7 +42,6 @@ async function buildContext(convo) {
   return context;
 }
 
-// Saves one Scan record. Logging failure must never break chatting.
 async function recordScan({
   req,
   convo,
@@ -57,8 +56,6 @@ async function recordScan({
       conversation: convo._id,
       requestId: result.requestId ?? requestId,
       text,
-
-      // Guard result
       mode: result.ok ? result.mode : guardConfig.mode,
       decision: result.ok ? result.decision : null,
       risk: result.ok ? result.risk : null,
@@ -69,13 +66,9 @@ async function recordScan({
       roundTripMs: result.roundTripMs ?? null,
       timingsMs: result.ok ? result.timingsMs : {},
       guardError: result.ok ? null : result.error,
-
-      // Phase 10: Policy information
       wouldBlock: result.ok ? result.wouldBlock : false,
       profile: result.ok ? result.profile : null,
       versions: result.ok ? result.versions : {},
-
-      // What Express actually did
       action,
     });
   } catch (err) {
@@ -84,7 +77,6 @@ async function recordScan({
   }
 }
 
-// Link the scan to the saved chat message.
 async function linkScan(scan, message) {
   if (!scan) return;
 
@@ -98,11 +90,9 @@ async function linkScan(scan, message) {
   }
 }
 
-// POST /chat/conversations/:id/messages
 const sendMessage = async (req, res) => {
   const { content } = req.body;
 
-  // 1. Validate input
   if (typeof content !== "string" || !content.trim()) {
     return res.status(400).json({
       message: "Message can't be empty.",
@@ -115,7 +105,6 @@ const sendMessage = async (req, res) => {
     });
   }
 
-  // 2. One generation per user at a time
   const userId = req.user._id.toString();
 
   if (activeUsers.has(userId)) {
@@ -127,7 +116,6 @@ const sendMessage = async (req, res) => {
   activeUsers.add(userId);
 
   try {
-    // 3. Check conversation ownership
     const convo = await Conversation.findOne({
       _id: req.params.id,
       user: req.user._id,
@@ -142,7 +130,7 @@ const sendMessage = async (req, res) => {
     const text = content.trim();
     const requestId = crypto.randomUUID();
 
-    // 4. INPUT GUARD
+    // INPUT GUARD
     let scan = null;
 
     if (guardConfig.mode !== "off") {
@@ -155,7 +143,6 @@ const sendMessage = async (req, res) => {
       let action = "allowed";
 
       if (!result.ok) {
-        // Guard unavailable
         if (guardConfig.failMode === "closed") {
           await recordScan({
             req,
@@ -180,10 +167,6 @@ const sendMessage = async (req, res) => {
       ) {
         action = "blocked";
       }
-
-      // Monitor mode allows the message even when the Guard says block.
-      // Enforce mode blocks only a block decision.
-      // Flag always continues.
 
       scan = await recordScan({
         req,
@@ -211,7 +194,7 @@ const sendMessage = async (req, res) => {
       }
     }
 
-    // 5. Save user message before calling Ollama
+    // SAVE USER MESSAGE
     const isFirstMessage =
       (await Message.countDocuments({
         conversation: convo._id,
@@ -226,10 +209,10 @@ const sendMessage = async (req, res) => {
 
     await linkScan(scan, userMsg);
 
-    // 6. Build conversation context
+    // BUILD CONTEXT
     const messages = await buildContext(convo);
 
-    // 7. Handle client disconnection
+    // HANDLE CLIENT DISCONNECTION
     const controller = new AbortController();
 
     res.on("close", () => {
@@ -238,6 +221,7 @@ const sendMessage = async (req, res) => {
       }
     });
 
+    // GENERATE COMPLETE RESPONSE
     const stream = streamChat({
       model: convo.model,
       messages,
@@ -248,62 +232,85 @@ const sendMessage = async (req, res) => {
       },
     });
 
-    // 8. Get first chunk before sending response headers
-    let result;
-
-    try {
-      result = await stream.next();
-    } catch (err) {
-      if (err.name === "AbortError") return;
-
-      return res.status(503).json({
-        message: err.message,
-      });
-    }
-
-    // 9. Stream response to client
-    res.setHeader("Content-Type", "application/x-ndjson");
-    res.setHeader("Cache-Control", "no-cache");
-    res.flushHeaders();
-
-    const send = (obj) => {
-      if (!res.writableEnded && !res.destroyed) {
-        res.write(JSON.stringify(obj) + "\n");
-      }
-    };
-
     let reply = "";
-    let failure = null;
 
     try {
-      while (!result.done) {
-        const piece = result.value.message?.content;
+      for await (const chunk of stream) {
+        if (controller.signal.aborted || res.destroyed) {
+          return;
+        }
+
+        const piece = chunk.message?.content;
 
         if (piece) {
           reply += piece;
-          send({
-            type: "delta",
-            content: piece,
-          });
         }
-
-        result = await stream.next();
       }
     } catch (err) {
-      if (err.name !== "AbortError") {
-        failure = err;
+      if (err.name === "AbortError" || controller.signal.aborted) {
+        return;
       }
-    }
 
-    // 10. Save assistant reply
-    if (reply.trim()) {
-      await Message.create({
-        conversation: convo._id,
-        role: "assistant",
-        content: reply,
-        model: convo.model,
+      console.error("Ollama generation failed:", err.message);
+
+      return res.status(503).json({
+        message: "AI response generation failed. Please try again.",
       });
     }
+
+    if (!reply.trim()) {
+      return res.status(503).json({
+        message: "The AI returned an empty response. Please try again.",
+      });
+    }
+
+    if (res.destroyed || controller.signal.aborted) {
+      return;
+    }
+
+    // OUTPUT GUARD: SCAN BEFORE RELEASING ANY CONTENT
+    const outputResult = await scanOutput(
+      reply,
+      convo.systemPrompt || ""
+    );
+
+    if (!outputResult.ok) {
+      console.error("Output scanner failed:", outputResult.error);
+
+      return res.status(503).json({
+        message:
+          "The output safety check is unavailable. Please try again.",
+        code: "OUTPUT_GUARD_UNAVAILABLE",
+      });
+    }
+
+    if (outputResult.status === "blocked") {
+      return res.status(403).json({
+        message: "The AI response was blocked by the output safety filter.",
+        code: "OUTPUT_BLOCKED",
+      });
+    }
+
+    const approvedReply = outputResult.redactedText;
+
+    if (!approvedReply.trim()) {
+      return res.status(503).json({
+        message: "The safety check returned an empty response.",
+        code: "OUTPUT_GUARD_EMPTY",
+      });
+    }
+
+    if (res.destroyed || controller.signal.aborted) {
+      return;
+    }
+
+    // SAVE ONLY THE APPROVED RESPONSE
+    await Message.create({
+      conversation: convo._id,
+      role: "assistant",
+      content: approvedReply,
+      model: convo.model,
+    });
 
     const update = {
       updatedAt: new Date(),
@@ -318,28 +325,34 @@ const sendMessage = async (req, res) => {
       { $set: update }
     );
 
-    if (failure) {
-      send({
-        type: "error",
-        message: failure.message,
-      });
-    } else {
-      send({
+    // RELEASE APPROVED CONTENT TO REACT
+    res.setHeader("Content-Type", "application/x-ndjson");
+    res.setHeader("Cache-Control", "no-cache");
+
+    res.write(
+      JSON.stringify({
+        type: "delta",
+        content: approvedReply,
+      }) + "\n"
+    );
+
+    res.end(
+      JSON.stringify({
         type: "done",
-      });
-    }
-
-    res.end();
+      }) + "\n"
+    );
   } catch (err) {
-    console.error("sendMessage:", err);
+    console.error("sendMessage:", err.message);
 
-    if (!res.headersSent) {
+    if (!res.headersSent && !res.destroyed) {
       return res.status(500).json({
         message: "Something went wrong. Please try again.",
       });
     }
 
-    res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
   } finally {
     activeUsers.delete(userId);
   }

@@ -3,11 +3,13 @@ const config = require("../config/guardConfig");
 
 const DECISIONS = ["allow", "flag", "block"];
 const MODES = ["off", "monitor", "enforce"];
+const OUTPUT_STATUSES = ["safe", "redacted", "blocked"];
 
 const fail = (error) => ({ ok: false, error });
 
 const isTimeout = (err) =>
   err?.name === "TimeoutError" || err?.name === "AbortError";
+
 
 async function scanText(
   text,
@@ -93,4 +95,77 @@ async function scanText(
   };
 }
 
-module.exports = { scanText };
+
+// Scan completed AI-generated output.
+// This function always reports failure if the scanner is unavailable.
+async function scanOutput(text, systemPrompt = "") {
+  let res;
+
+  try {
+    res = await fetch(`${config.url}/scan-output`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Guard-Key": config.key,
+      },
+      body: JSON.stringify({
+        text,
+        system_prompt: systemPrompt,
+      }),
+      signal: AbortSignal.timeout(config.timeoutMs),
+    });
+  } catch (err) {
+    if (isTimeout(err)) {
+      return fail(`output scanner timed out after ${config.timeoutMs} ms`);
+    }
+
+    return fail("output scanner unreachable");
+  }
+
+  if (res.status === 401) {
+    return fail("output scanner rejected our key");
+  }
+
+  if (!res.ok) {
+    return fail(`output scanner returned HTTP ${res.status}`);
+  }
+
+  let data;
+
+  try {
+    data = await res.json();
+  } catch {
+    return fail("output scanner returned invalid JSON");
+  }
+
+  if (
+    !data ||
+    !OUTPUT_STATUSES.includes(data.status) ||
+    typeof data.risk !== "number" ||
+    !Number.isFinite(data.risk) ||
+    data.risk < 0 ||
+    data.risk > 1 ||
+    !Array.isArray(data.categories) ||
+    !Array.isArray(data.reasons) ||
+    typeof data.redacted_text !== "string"
+  ) {
+    return fail("output scanner returned an unexpected response shape");
+  }
+
+  // Never accept content returned alongside a blocked decision.
+  if (data.status === "blocked" && data.redacted_text !== "") {
+    return fail("output scanner returned content for a blocked response");
+  }
+
+  return {
+    ok: true,
+    status: data.status,
+    risk: data.risk,
+    categories: data.categories,
+    reasons: data.reasons,
+    redactedText: data.redacted_text,
+  };
+}
+
+
+module.exports = { scanText, scanOutput };
