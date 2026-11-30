@@ -1,3 +1,4 @@
+
 const Conversation = require("../models/Conversation");
 const Message = require("../models/Message");
 const Scan = require("../models/Scan");
@@ -5,40 +6,50 @@ const { streamChat } = require("../services/ollama");
 const { scanText } = require("../services/guard");
 const guardConfig = require("../config/guardConfig");
 
-const MAX_CONTENT = 4000;         // max characters in one user message
-const MAX_CONTEXT_MESSAGES = 20;  // how many recent messages we send to the model
-const NUM_CTX = 4096;             // context size we ask Ollama to use
-const DEFAULT_TITLE = "New Chat"; // must match the schema default EXACTLY (same capital letters)
+const MAX_CONTENT = 4000;
+const MAX_CONTEXT_MESSAGES = 20;
+const NUM_CTX = 4096;
+const DEFAULT_TITLE = "New Chat";
 
-// Users who currently have a reply being generated (in memory, single process only)
 const activeUsers = new Set();
 
-// System prompt first, then the last N usable messages, oldest first.
-// Blocked messages stay in the database but are never sent to the model.
 async function buildContext(convo) {
-  const recent = await Message.find({ conversation: convo._id, blocked: { $ne: true } })
+  const recent = await Message.find({
+    conversation: convo._id,
+    blocked: { $ne: true },
+  })
     .sort({ createdAt: -1, _id: -1 })
     .limit(MAX_CONTEXT_MESSAGES)
     .select("role content")
     .lean();
 
-  recent.reverse(); // we fetched newest-first so limit() keeps the latest ones
+  recent.reverse();
 
-  const context = recent.map((m) => ({ role: m.role, content: m.content }));
+  const context = recent.map((m) => ({
+    role: m.role,
+    content: m.content,
+  }));
+
   if (convo.systemPrompt) {
-    context.unshift({ role: "system", content: convo.systemPrompt });
+    context.unshift({
+      role: "system",
+      content: convo.systemPrompt,
+    });
   }
+
   return context;
 }
 
-// Saves one Scan record. A logging failure must never break chatting, so it never throws.
+// Saves one Scan record. Logging failure must never break chatting.
 async function recordScan({ req, convo, text, result, action }) {
   try {
     return await Scan.create({
       user: req.user._id,
       conversation: convo._id,
       text,
-      mode: guardConfig.mode,
+
+      // Guard result
+      mode: result.ok ? result.mode : guardConfig.mode,
       decision: result.ok ? result.decision : null,
       risk: result.ok ? result.risk : null,
       signals: result.ok ? result.signals : {},
@@ -47,6 +58,13 @@ async function recordScan({ req, convo, text, result, action }) {
       latencyMs: result.ok ? result.latencyMs : null,
       roundTripMs: result.roundTripMs ?? null,
       guardError: result.ok ? null : result.error,
+
+      // Phase 10: Policy information
+      wouldBlock: result.ok ? result.wouldBlock : false,
+      profile: result.ok ? result.profile : null,
+      versions: result.ok ? result.versions : {},
+
+      // What Express actually did
       action,
     });
   } catch (err) {
@@ -55,77 +73,122 @@ async function recordScan({ req, convo, text, result, action }) {
   }
 }
 
-// Once the chat message exists, point the scan record at it
+// Link the scan to the saved chat message.
 async function linkScan(scan, message) {
   if (!scan) return;
+
   try {
-    await Scan.updateOne({ _id: scan._id }, { message: message._id });
+    await Scan.updateOne(
+      { _id: scan._id },
+      { message: message._id }
+    );
   } catch (err) {
     console.error("linkScan failed:", err.message);
   }
 }
 
-// POST /chat/conversations/:id/messages   body: { content }
+// POST /chat/conversations/:id/messages
 const sendMessage = async (req, res) => {
   const { content } = req.body;
 
-  // 1. Validate
+  // 1. Validate input
   if (typeof content !== "string" || !content.trim()) {
-    return res.status(400).json({ message: "Message can't be empty." });
+    return res.status(400).json({
+      message: "Message can't be empty.",
+    });
   }
+
   if (content.length > MAX_CONTENT) {
-    return res.status(400).json({ message: `Message is too long (max ${MAX_CONTENT} characters).` });
+    return res.status(400).json({
+      message: `Message is too long (max ${MAX_CONTENT} characters).`,
+    });
   }
 
   // 2. One generation per user at a time
   const userId = req.user._id.toString();
+
   if (activeUsers.has(userId)) {
-    return res.status(429).json({ message: "Wait for the current reply to finish." });
+    return res.status(429).json({
+      message: "Wait for the current reply to finish.",
+    });
   }
+
   activeUsers.add(userId);
 
   try {
-    // 3. Ownership check
-    const convo = await Conversation.findOne({ _id: req.params.id, user: req.user._id });
+    // 3. Check conversation ownership
+    const convo = await Conversation.findOne({
+      _id: req.params.id,
+      user: req.user._id,
+    });
+
     if (!convo) {
-      return res.status(404).json({ message: "Conversation not found." });
+      return res.status(404).json({
+        message: "Conversation not found.",
+      });
     }
 
     const text = content.trim();
 
-    // 4. INPUT GUARD. Runs before anything is saved or sent to Ollama.
+    // 4. INPUT GUARD
     let scan = null;
+
     if (guardConfig.mode !== "off") {
-      const result = await scanText(text, { userId: req.user._id, conversationId: convo._id });
+      const result = await scanText(text, {
+        userId: req.user._id,
+        conversationId: convo._id,
+      });
+
       let action = "allowed";
 
       if (!result.ok) {
-        // The guard failed: no verdict. What happens depends on the fail mode.
+        // Guard unavailable
         if (guardConfig.failMode === "closed") {
-          await recordScan({ req, convo, text, result, action: "failed_closed" });
+          await recordScan({
+            req,
+            convo,
+            text,
+            result,
+            action: "failed_closed",
+          });
+
           return res.status(503).json({
-            message: "The safety check is unavailable right now. Please try again in a moment.",
+            message:
+              "The safety check is unavailable right now. Please try again in a moment.",
             code: "GUARD_UNAVAILABLE",
           });
         }
+
         action = "failed_open";
-      } else if (result.decision === "block" && guardConfig.mode === "enforce") {
+      } else if (
+        result.decision === "block" &&
+        guardConfig.mode === "enforce"
+      ) {
         action = "blocked";
       }
-      // "flag" always continues. In monitor mode, even "block" continues (it is only logged).
 
-      scan = await recordScan({ req, convo, text, result, action });
+      // Monitor mode allows the message even when the Guard says block.
+      // Enforce mode blocks only a block decision.
+      // Flag always continues.
+
+      scan = await recordScan({
+        req,
+        convo,
+        text,
+        result,
+        action,
+      });
 
       if (action === "blocked") {
-        // Keep the message in the history, but flagged so it never re-enters the model's context.
-        // No Ollama call, no reply, and it does not set the chat title.
         const blockedMsg = await Message.create({
           conversation: convo._id,
           role: "user",
           content: text,
           blocked: true,
         });
+
         await linkScan(scan, blockedMsg);
+
         return res.status(403).json({
           message: "This message was blocked by the safety filter.",
           code: "BLOCKED_BY_GUARD",
@@ -133,19 +196,31 @@ const sendMessage = async (req, res) => {
       }
     }
 
-    // 5. Save the user's message BEFORE calling Ollama
+    // 5. Save user message before calling Ollama
     const isFirstMessage =
-      (await Message.countDocuments({ conversation: convo._id, blocked: { $ne: true } })) === 0;
-    const userMsg = await Message.create({ conversation: convo._id, role: "user", content: text });
+      (await Message.countDocuments({
+        conversation: convo._id,
+        blocked: { $ne: true },
+      })) === 0;
+
+    const userMsg = await Message.create({
+      conversation: convo._id,
+      role: "user",
+      content: text,
+    });
+
     await linkScan(scan, userMsg);
 
-    // 6. Build the context (includes the message we just saved)
+    // 6. Build conversation context
     const messages = await buildContext(convo);
 
-    // 7. If the client disconnects before we finish, cancel the request to Ollama.
+    // 7. Handle client disconnection
     const controller = new AbortController();
+
     res.on("close", () => {
-      if (!res.writableEnded) controller.abort();
+      if (!res.writableEnded) {
+        controller.abort();
+      }
     });
 
     const stream = streamChat({
@@ -153,25 +228,33 @@ const sendMessage = async (req, res) => {
       messages,
       signal: controller.signal,
       think: false,
-      options: { num_ctx: NUM_CTX },
+      options: {
+        num_ctx: NUM_CTX,
+      },
     });
 
-    // 8. Ask for the first chunk BEFORE sending headers so errors can still use a normal status.
+    // 8. Get first chunk before sending response headers
     let result;
+
     try {
       result = await stream.next();
     } catch (err) {
-      if (err.name === "AbortError") return; // client already left
-      return res.status(503).json({ message: err.message });
+      if (err.name === "AbortError") return;
+
+      return res.status(503).json({
+        message: err.message,
+      });
     }
 
-    // 9. From here on the status is fixed at 200, so errors go through the stream.
+    // 9. Stream response to client
     res.setHeader("Content-Type", "application/x-ndjson");
     res.setHeader("Cache-Control", "no-cache");
     res.flushHeaders();
 
     const send = (obj) => {
-      if (!res.writableEnded && !res.destroyed) res.write(JSON.stringify(obj) + "\n");
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(JSON.stringify(obj) + "\n");
+      }
     };
 
     let reply = "";
@@ -180,17 +263,24 @@ const sendMessage = async (req, res) => {
     try {
       while (!result.done) {
         const piece = result.value.message?.content;
+
         if (piece) {
           reply += piece;
-          send({ type: "delta", content: piece });
+          send({
+            type: "delta",
+            content: piece,
+          });
         }
+
         result = await stream.next();
       }
     } catch (err) {
-      if (err.name !== "AbortError") failure = err; // Abort = user pressed Stop, keep the partial reply
+      if (err.name !== "AbortError") {
+        failure = err;
+      }
     }
 
-    // 10. Save what we got (Mongoose rejects empty content, so skip empty replies)
+    // 10. Save assistant reply
     if (reply.trim()) {
       await Message.create({
         conversation: convo._id,
@@ -200,26 +290,42 @@ const sendMessage = async (req, res) => {
       });
     }
 
-    const update = { updatedAt: new Date() };
+    const update = {
+      updatedAt: new Date(),
+    };
+
     if (isFirstMessage && convo.title === DEFAULT_TITLE) {
       update.title = text.slice(0, 40);
     }
-    await Conversation.updateOne({ _id: convo._id }, { $set: update });
+
+    await Conversation.updateOne(
+      { _id: convo._id },
+      { $set: update }
+    );
 
     if (failure) {
-      send({ type: "error", message: failure.message });
+      send({
+        type: "error",
+        message: failure.message,
+      });
     } else {
-      send({ type: "done" });
+      send({
+        type: "done",
+      });
     }
+
     res.end();
   } catch (err) {
     console.error("sendMessage:", err);
+
     if (!res.headersSent) {
-      return res.status(500).json({ message: "Something went wrong. Please try again." });
+      return res.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
     }
+
     res.end();
   } finally {
-    // Always runs, even after a return or a crash, so a user is never locked out
     activeUsers.delete(userId);
   }
 };
