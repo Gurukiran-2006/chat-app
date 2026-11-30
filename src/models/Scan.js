@@ -1,26 +1,61 @@
+
 const mongoose = require("mongoose");
 
 const scanSchema = new mongoose.Schema(
   {
-    user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-    conversation: { type: mongoose.Schema.Types.ObjectId, ref: "Conversation", required: true },
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
 
-    message: { type: mongoose.Schema.Types.ObjectId, ref: "Message", default: null },
+    conversation: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Conversation",
+      required: true,
+    },
 
-    text: { type: String, required: true },
+    message: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Message",
+      default: null,
+    },
 
-    mode: { type: String, enum: ["monitor", "enforce"], required: true },
+    requestId: {
+      type: String,
+      required: true,
+      index: true,
+    },
 
-    decision: { type: String, enum: ["allow", "flag", "block"], default: null },
+    // Phase 11: Text can be erased after 30 days
+    text: {
+      type: String,
+      default: null,
+    },
+
+    mode: {
+      type: String,
+      enum: ["monitor", "enforce"],
+      required: true,
+    },
+
+    decision: {
+      type: String,
+      enum: ["allow", "flag", "block"],
+      default: null,
+    },
+
     risk: { type: Number, min: 0, max: 1, default: null },
     signals: { type: mongoose.Schema.Types.Mixed, default: {} },
     flags: { type: [String], default: [] },
     guardVersion: { type: String, default: null },
     latencyMs: { type: Number, default: null },
     roundTripMs: { type: Number, default: null },
+
+    timingsMs: { type: mongoose.Schema.Types.Mixed, default: {} },
+
     guardError: { type: String, default: null },
 
-    // Phase 10: Guard policy information
     wouldBlock: { type: Boolean, default: false },
     profile: { type: String, default: null },
     versions: { type: mongoose.Schema.Types.Mixed, default: {} },
@@ -37,5 +72,6 @@ const scanSchema = new mongoose.Schema(
 scanSchema.index({ user: 1, createdAt: -1 });
 scanSchema.index({ decision: 1, createdAt: -1 });
 scanSchema.index({ conversation: 1, createdAt: 1 });
+scanSchema.index({ createdAt: 1 }, { expireAfterSeconds: 15552000 });
 
 module.exports = mongoose.model("Scan", scanSchema);

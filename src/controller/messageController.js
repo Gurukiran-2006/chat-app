@@ -1,4 +1,6 @@
 
+const crypto = require("crypto");
+
 const Conversation = require("../models/Conversation");
 const Message = require("../models/Message");
 const Scan = require("../models/Scan");
@@ -41,11 +43,19 @@ async function buildContext(convo) {
 }
 
 // Saves one Scan record. Logging failure must never break chatting.
-async function recordScan({ req, convo, text, result, action }) {
+async function recordScan({
+  req,
+  convo,
+  text,
+  result,
+  requestId,
+  action,
+}) {
   try {
     return await Scan.create({
       user: req.user._id,
       conversation: convo._id,
+      requestId: result.requestId ?? requestId,
       text,
 
       // Guard result
@@ -57,6 +67,7 @@ async function recordScan({ req, convo, text, result, action }) {
       guardVersion: result.ok ? result.version : null,
       latencyMs: result.ok ? result.latencyMs : null,
       roundTripMs: result.roundTripMs ?? null,
+      timingsMs: result.ok ? result.timingsMs : {},
       guardError: result.ok ? null : result.error,
 
       // Phase 10: Policy information
@@ -129,6 +140,7 @@ const sendMessage = async (req, res) => {
     }
 
     const text = content.trim();
+    const requestId = crypto.randomUUID();
 
     // 4. INPUT GUARD
     let scan = null;
@@ -137,6 +149,7 @@ const sendMessage = async (req, res) => {
       const result = await scanText(text, {
         userId: req.user._id,
         conversationId: convo._id,
+        requestId,
       });
 
       let action = "allowed";
@@ -149,6 +162,7 @@ const sendMessage = async (req, res) => {
             convo,
             text,
             result,
+            requestId,
             action: "failed_closed",
           });
 
@@ -176,6 +190,7 @@ const sendMessage = async (req, res) => {
         convo,
         text,
         result,
+        requestId,
         action,
       });
 

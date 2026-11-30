@@ -5,10 +5,14 @@ const DECISIONS = ["allow", "flag", "block"];
 const MODES = ["off", "monitor", "enforce"];
 
 const fail = (error) => ({ ok: false, error });
+
 const isTimeout = (err) =>
   err?.name === "TimeoutError" || err?.name === "AbortError";
 
-async function scanText(text, { userId, conversationId } = {}) {
+async function scanText(
+  text,
+  { userId, conversationId, requestId } = {}
+) {
   const started = Date.now();
 
   let res;
@@ -19,6 +23,7 @@ async function scanText(text, { userId, conversationId } = {}) {
       headers: {
         "Content-Type": "application/json",
         "X-Guard-Key": config.key,
+        ...(requestId ? { "X-Request-Id": requestId } : {}),
       },
       body: JSON.stringify({
         text,
@@ -38,9 +43,7 @@ async function scanText(text, { userId, conversationId } = {}) {
   }
 
   if (res.status === 401) {
-    console.error(
-      "[guard] 401 Unauthorized: GUARD_KEY does not match"
-    );
+    console.error("[guard] 401 Unauthorized: GUARD_KEY does not match");
     return fail("guard rejected our key (configuration error)");
   }
 
@@ -73,6 +76,7 @@ async function scanText(text, { userId, conversationId } = {}) {
 
   return {
     ok: true,
+    requestId: data.request_id ?? requestId ?? null,
     decision: data.decision,
     risk: data.risk,
     mode: data.mode,
@@ -81,6 +85,7 @@ async function scanText(text, { userId, conversationId } = {}) {
     versions: data.versions ?? {},
     signals: data.signals ?? {},
     flags: Array.isArray(data.flags) ? data.flags : [],
+    timingsMs: data.timings_ms ?? {},
     latencyMs:
       typeof data.latency_ms === "number" ? data.latency_ms : null,
     version: data.version ?? null,
