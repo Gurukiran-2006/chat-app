@@ -4,6 +4,8 @@ const crypto = require("crypto");
 const Conversation = require("../models/Conversation");
 const Message = require("../models/Message");
 const Scan = require("../models/Scan");
+const OutputScan = require("../models/OutputScan");
+
 const { streamChat } = require("../services/ollama");
 const { scanText, scanOutput } = require("../services/guard");
 const guardConfig = require("../config/guardConfig");
@@ -42,6 +44,7 @@ async function buildContext(convo) {
   return context;
 }
 
+// INPUT GUARD: SAVE SCAN
 async function recordScan({
   req,
   convo,
@@ -77,6 +80,7 @@ async function recordScan({
   }
 }
 
+// INPUT GUARD: LINK SCAN TO MESSAGE
 async function linkScan(scan, message) {
   if (!scan) return;
 
@@ -87,6 +91,38 @@ async function linkScan(scan, message) {
     );
   } catch (err) {
     console.error("linkScan failed:", err.message);
+  }
+}
+
+// OUTPUT SCANNER: SAVE SCAN METADATA ONLY
+async function recordOutputScan({
+  req,
+  convo,
+  result,
+  action,
+  message = null,
+  status = null,
+  roundTripMs = null,
+}) {
+  try {
+    return await OutputScan.create({
+      user: req.user._id,
+      conversation: convo._id,
+      message: message?._id ?? null,
+
+      status: status ?? (result.ok ? result.status : "failed"),
+      risk: result.ok ? result.risk : null,
+      categories:
+        result.ok && Array.isArray(result.categories)
+          ? result.categories
+          : [],
+
+      action,
+      roundTripMs: roundTripMs ?? result.roundTripMs ?? null,
+    });
+  } catch (err) {
+    console.error("recordOutputScan failed:", err.message);
+    return null;
   }
 }
 
@@ -268,14 +304,27 @@ const sendMessage = async (req, res) => {
       return;
     }
 
-    // OUTPUT GUARD: SCAN BEFORE RELEASING ANY CONTENT
+    // OUTPUT GUARD: SCAN BEFORE RELEASING CONTENT
+    const outputScanStartedAt = Date.now();
+
     const outputResult = await scanOutput(
       reply,
       convo.systemPrompt || ""
     );
 
+    const outputRoundTripMs = Date.now() - outputScanStartedAt;
+
+    // OUTPUT SCANNER FAILURE
     if (!outputResult.ok) {
       console.error("Output scanner failed:", outputResult.error);
+
+      await recordOutputScan({
+        req,
+        convo,
+        result: outputResult,
+        action: "failed",
+        roundTripMs: outputRoundTripMs,
+      });
 
       return res.status(503).json({
         message:
@@ -284,7 +333,16 @@ const sendMessage = async (req, res) => {
       });
     }
 
+    // OUTPUT BLOCKED
     if (outputResult.status === "blocked") {
+      await recordOutputScan({
+        req,
+        convo,
+        result: outputResult,
+        action: "blocked",
+        roundTripMs: outputRoundTripMs,
+      });
+
       return res.status(403).json({
         message: "The AI response was blocked by the output safety filter.",
         code: "OUTPUT_BLOCKED",
@@ -293,7 +351,17 @@ const sendMessage = async (req, res) => {
 
     const approvedReply = outputResult.redactedText;
 
+    // EMPTY APPROVED RESPONSE
     if (!approvedReply.trim()) {
+      await recordOutputScan({
+        req,
+        convo,
+        result: outputResult,
+        action: "failed",
+        status: "failed",
+        roundTripMs: outputRoundTripMs,
+      });
+
       return res.status(503).json({
         message: "The safety check returned an empty response.",
         code: "OUTPUT_GUARD_EMPTY",
@@ -305,11 +373,21 @@ const sendMessage = async (req, res) => {
     }
 
     // SAVE ONLY THE APPROVED RESPONSE
-    await Message.create({
+    const assistantMsg = await Message.create({
       conversation: convo._id,
       role: "assistant",
       content: approvedReply,
       model: convo.model,
+    });
+
+    // SAVE OUTPUT SCAN METADATA AND LINK TO MESSAGE
+    await recordOutputScan({
+      req,
+      convo,
+      result: outputResult,
+      action: "released",
+      message: assistantMsg,
+      roundTripMs: outputRoundTripMs,
     });
 
     const update = {

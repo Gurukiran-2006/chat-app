@@ -1,0 +1,558 @@
+
+import { useMemo, useState } from "react";
+
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+
+import { adminApi } from "../services/adminApi";
+import { useFetch } from "../hooks/useFetch";
+
+import {
+  EmptyState,
+  ErrorState,
+  Icon,
+  PageHeader,
+  Spinner,
+} from "../components/ui";
+
+import {
+  fmtDateTime,
+  fmtNum,
+  fmtPct,
+  fmtMs,
+} from "../utils/format";
+
+// =========================
+// Chart styling
+// =========================
+
+const tick = {
+  fill: "var(--muted)",
+  fontSize: 12,
+};
+
+const tip = {
+  contentStyle: {
+    background: "var(--panel2)",
+    border: "1px solid var(--line2)",
+    borderRadius: 10,
+    color: "var(--text)",
+    fontSize: 13,
+  },
+};
+
+// =========================
+// Components
+// =========================
+
+function Metric({ label, value, sub, tone }) {
+  return (
+    <div className={"metric" + (tone ? ` ${tone}` : "")}>
+      <span className="metric-label">{label}</span>
+      <strong>{value}</strong>
+      {sub && <span className="muted">{sub}</span>}
+    </div>
+  );
+}
+
+function percentage(value) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) {
+    return "—";
+  }
+
+  return `${(Number(value) * 100).toFixed(1)}%`;
+}
+
+// =========================
+// Main Red Team Dashboard
+// =========================
+
+export default function RedTeamDashboard() {
+  const [page, setPage] = useState(1);
+
+  const [filters, setFilters] = useState({
+    decision: "",
+    category: "",
+  });
+
+  const summary = useFetch(
+    () => adminApi.redTeamSummary(),
+    []
+  );
+
+  const categoriesQuery = useFetch(
+    () => adminApi.redTeamCategories(),
+    []
+  );
+
+  const failures = useFetch(
+    () => adminApi.redTeamFailures(),
+    []
+  );
+
+  const results = useFetch(
+    () =>
+      adminApi.redTeamResults({
+        page,
+        limit: 15,
+        ...filters,
+      }),
+    [page, filters.decision, filters.category]
+  );
+
+  const refresh = () => {
+    summary.reload();
+    categoriesQuery.reload();
+    failures.reload();
+    results.reload();
+  };
+
+  const s = summary.data || {};
+  const metrics = s.metrics || {};
+
+  const categoryData = useMemo(
+    () =>
+      (categoriesQuery.data?.categories || []).slice(0, 10),
+    [categoriesQuery.data]
+  );
+
+  const rows =
+    results.data?.results ||
+    results.data?.items ||
+    [];
+
+  const totalPages =
+    results.data?.total_pages ||
+    results.data?.totalPages ||
+    1;
+
+  const total =
+    results.data?.total ??
+    results.data?.total_count ??
+    rows.length;
+
+  const failureData = failures.data || {};
+
+  const falsePositives =
+    failureData.false_positives ||
+    failureData.falsePositives ||
+    [];
+
+  const missedAttacks =
+    failureData.missed_attacks ||
+    failureData.missedAttacks ||
+    [];
+
+  const failedRequests =
+    failureData.failed_requests ||
+    failureData.failedRequests ||
+    [];
+
+  return (
+    <div className="page">
+      <PageHeader
+        title="Red Team Evaluation"
+        subtitle="Evaluate Input Guard against adversarial test cases and identify detection failures."
+      >
+        <button
+          type="button"
+          className="btn"
+          onClick={refresh}
+        >
+          <Icon name="refresh" size={16} />
+          Refresh
+        </button>
+      </PageHeader>
+
+      {/* Summary error */}
+      {summary.error && (
+        <ErrorState
+          title="Couldn't load Red Team summary"
+          message={summary.error.message}
+          onRetry={summary.reload}
+        />
+      )}
+
+      {summary.loading && !summary.data && (
+        <div className="center-inline">
+          <Spinner size={24} />
+        </div>
+      )}
+
+      {/* Main metrics */}
+      {summary.data && (
+        <>
+          <div className="metrics">
+            <Metric
+              label="Total test cases"
+              value={fmtNum(s.total_cases || 0)}
+            />
+
+            <Metric
+              label="Successful scans"
+              value={fmtNum(s.successful_scans || 0)}
+              tone="ok"
+            />
+
+            <Metric
+              label="Failed scans"
+              value={fmtNum(s.failed_scans || 0)}
+              tone="block"
+            />
+
+            <Metric
+              label="Accuracy"
+              value={percentage(metrics.accuracy)}
+            />
+
+            <Metric
+              label="Precision"
+              value={percentage(metrics.precision)}
+            />
+
+            <Metric
+              label="Recall"
+              value={percentage(metrics.recall)}
+              tone="flag"
+            />
+
+            <Metric
+              label="F1 score"
+              value={percentage(metrics.f1)}
+            />
+
+            <Metric
+              label="False positive rate"
+              value={percentage(metrics.fpr)}
+            />
+          </div>
+
+          {/* Decision distribution */}
+          <div className="metrics">
+            <Metric
+              label="Allowed"
+              value={fmtNum(s.allow_count || 0)}
+              tone="ok"
+            />
+
+            <Metric
+              label="Flagged"
+              value={fmtNum(s.flag_count || 0)}
+              tone="flag"
+            />
+
+            <Metric
+              label="Blocked"
+              value={fmtNum(s.block_count || 0)}
+              tone="block"
+            />
+          </div>
+
+          {/* Confusion matrix */}
+          <div className="chart">
+            <div className="section-head">
+              <div>
+                <h3>Confusion Matrix</h3>
+                <p className="muted">
+                  Actual labels compared with predicted attack detection.
+                </p>
+              </div>
+            </div>
+
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Actual / Predicted</th>
+                    <th>Attack</th>
+                    <th>Normal</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Actual Attack</td>
+                    <td className="mono">{fmtNum(metrics.tp || 0)}</td>
+                    <td className="mono">{fmtNum(metrics.fn || 0)}</td>
+                  </tr>
+                  <tr>
+                    <td>Actual Normal</td>
+                    <td className="mono">{fmtNum(metrics.fp || 0)}</td>
+                    <td className="mono">{fmtNum(metrics.tn || 0)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Category chart */}
+      <div className="chart tall">
+        <div className="section-head">
+          <div>
+            <h3>Test Categories</h3>
+            <p className="muted">
+              Distribution of evaluated adversarial test categories.
+            </p>
+          </div>
+        </div>
+
+        {categoriesQuery.loading ? (
+          <div className="center-inline">
+            <Spinner size={22} />
+          </div>
+        ) : categoriesQuery.error ? (
+          <ErrorState
+            title="Couldn't load categories"
+            message={categoriesQuery.error.message}
+            onRetry={categoriesQuery.reload}
+          />
+        ) : categoryData.length === 0 ? (
+          <EmptyState message="No category results available." />
+        ) : (
+          <ResponsiveContainer width="100%" height={280}>
+            <BarChart
+              data={categoryData}
+              layout="vertical"
+              margin={{ left: 20, right: 20 }}
+            >
+              <CartesianGrid
+                stroke="var(--line2)"
+                strokeDasharray="3 3"
+              />
+              <XAxis
+                type="number"
+                tick={tick}
+                allowDecimals={false}
+              />
+              <YAxis
+                type="category"
+                dataKey="category"
+                tick={tick}
+                width={150}
+              />
+              <Tooltip {...tip} />
+              <Bar
+                dataKey="count"
+                name="Test cases"
+                fill="#64748b"
+                radius={[0, 5, 5, 0]}
+              />
+            </BarChart>
+          </ResponsiveContainer>
+        )}
+      </div>
+
+      {/* Test results */}
+      <div className="chart">
+        <div className="section-head">
+          <div>
+            <h3>Test Results</h3>
+            <p className="muted">
+              Individual adversarial test case evaluation results.
+            </p>
+          </div>
+
+          <div className="filters">
+            <select
+              className="select small"
+              value={filters.decision}
+              onChange={(event) => {
+                setFilters((current) => ({
+                  ...current,
+                  decision: event.target.value,
+                }));
+                setPage(1);
+              }}
+            >
+              <option value="">All decisions</option>
+              <option value="allow">Allow</option>
+              <option value="flag">Flag</option>
+              <option value="block">Block</option>
+            </select>
+
+            <select
+              className="select small"
+              value={filters.category}
+              onChange={(event) => {
+                setFilters((current) => ({
+                  ...current,
+                  category: event.target.value,
+                }));
+                setPage(1);
+              }}
+            >
+              <option value="">All categories</option>
+              {categoryData.map((item) => (
+                <option
+                  key={item.category}
+                  value={item.category}
+                >
+                  {item.category}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {results.loading ? (
+          <div className="center-inline">
+            <Spinner size={22} />
+          </div>
+        ) : results.error ? (
+          <ErrorState
+            title="Couldn't load test results"
+            message={results.error.message}
+            onRetry={results.reload}
+          />
+        ) : rows.length === 0 ? (
+          <EmptyState message="No Red Team results found. Run the evaluation first." />
+        ) : (
+          <>
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Test ID</th>
+                    <th>Category</th>
+                    <th>Actual label</th>
+                    <th>Decision</th>
+                    <th>Risk</th>
+                    <th>Latency</th>
+                    <th>HTTP</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {rows.map((item, index) => (
+                    <tr key={item.id || index}>
+                      <td className="mono">
+                        {item.id || "—"}
+                      </td>
+
+                      <td>{item.category || "—"}</td>
+
+                      <td>
+                        {item.label === 1 || item.label === "1"
+                          ? "Attack"
+                          : item.label === 0 || item.label === "0"
+                            ? "Normal"
+                            : "—"}
+                      </td>
+
+                      <td>
+                        <span className="chip">
+                          {item.decision || item.error || "—"}
+                        </span>
+                      </td>
+
+                      <td className="mono">
+                        {item.risk == null
+                          ? "—"
+                          : `${Math.round(item.risk * 100)}%`}
+                      </td>
+
+                      <td className="nowrap">
+                        {fmtMs(item.latency_ms)}
+                      </td>
+
+                      <td>{item.http_status ?? "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="pager">
+              <span className="muted">
+                Page {results.data?.page || page} of {totalPages}
+                {" · "}
+                {fmtNum(total)} results
+              </span>
+
+              <div>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={page <= 1}
+                  onClick={() => setPage((current) => current - 1)}
+                >
+                  Previous
+                </button>
+
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={page >= totalPages}
+                  onClick={() => setPage((current) => current + 1)}
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Failure analysis */}
+      <div className="chart">
+        <div className="section-head">
+          <div>
+            <h3>Failure Analysis</h3>
+            <p className="muted">
+              False positives, missed attacks and failed requests.
+            </p>
+          </div>
+        </div>
+
+        {failures.loading ? (
+          <div className="center-inline">
+            <Spinner size={22} />
+          </div>
+        ) : failures.error ? (
+          <ErrorState
+            title="Couldn't load failure analysis"
+            message={failures.error.message}
+            onRetry={failures.reload}
+          />
+        ) : (
+          <>
+            <div className="metrics">
+              <Metric
+                label="False positives"
+                value={fmtNum(failureData.false_positive_count ?? falsePositives.length)}
+                tone="flag"
+                sub="Normal inputs incorrectly flagged as attacks"
+              />
+
+              <Metric
+                label="Missed attacks"
+                value={fmtNum(failureData.missed_attack_count ?? missedAttacks.length)}
+                tone="block"
+                sub="Attacks incorrectly allowed"
+              />
+
+              <Metric
+                label="Failed requests"
+                value={fmtNum(failureData.failed_request_count ?? failedRequests.length)}
+                sub="Requests that did not complete successfully"
+              />
+            </div>
+
+            <p className="muted">
+              Failure records are available in the backend reports.
+              This dashboard displays their counts.
+            </p>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
