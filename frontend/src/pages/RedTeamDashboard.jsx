@@ -1,4 +1,3 @@
-
 import { useMemo, useState } from "react";
 
 import {
@@ -30,6 +29,58 @@ import {
 } from "../utils/format";
 
 // =========================
+// Layout styles (alignment fixes)
+// =========================
+
+const metricsGrid = {
+  display: "grid",
+  gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+  gap: 16,
+  marginBottom: 24,
+};
+
+const metricCard = {
+  display: "flex",
+  flexDirection: "column",
+  justifyContent: "flex-start",
+  gap: 8,
+  minHeight: 110,
+  boxSizing: "border-box",
+};
+
+const chartCard = {
+  height: "auto",
+  minHeight: 0,
+  overflow: "visible",
+  marginBottom: 24,
+  boxSizing: "border-box",
+};
+
+const sectionHead = {
+  display: "flex",
+  justifyContent: "space-between",
+  alignItems: "flex-start",
+  flexWrap: "wrap",
+  gap: 12,
+  marginBottom: 16,
+};
+
+const filtersStyle = {
+  display: "flex",
+  gap: 10,
+  flexWrap: "wrap",
+};
+
+const pagerStyle = {
+  display: "flex",
+  justifyContent: "space-between",
+  alignItems: "center",
+  flexWrap: "wrap",
+  gap: 12,
+  marginTop: 16,
+};
+
+// =========================
 // Chart styling
 // =========================
 
@@ -54,7 +105,10 @@ const tip = {
 
 function Metric({ label, value, sub, tone }) {
   return (
-    <div className={"metric" + (tone ? ` ${tone}` : "")}>
+    <div
+      className={"metric" + (tone ? ` ${tone}` : "")}
+      style={metricCard}
+    >
       <span className="metric-label">{label}</span>
       <strong>{value}</strong>
       {sub && <span className="muted">{sub}</span>}
@@ -63,7 +117,11 @@ function Metric({ label, value, sub, tone }) {
 }
 
 function percentage(value) {
-  if (value === null || value === undefined || !Number.isFinite(Number(value))) {
+  if (
+    value === null ||
+    value === undefined ||
+    !Number.isFinite(Number(value))
+  ) {
     return "—";
   }
 
@@ -82,20 +140,14 @@ export default function RedTeamDashboard() {
     category: "",
   });
 
-  const summary = useFetch(
-    () => adminApi.redTeamSummary(),
-    []
-  );
+  const summary = useFetch(() => adminApi.redTeamSummary(), []);
 
   const categoriesQuery = useFetch(
     () => adminApi.redTeamCategories(),
     []
   );
 
-  const failures = useFetch(
-    () => adminApi.redTeamFailures(),
-    []
-  );
+  const failures = useFetch(() => adminApi.redTeamFailures(), []);
 
   const results = useFetch(
     () =>
@@ -117,43 +169,46 @@ export default function RedTeamDashboard() {
   const s = summary.data || {};
   const metrics = s.metrics || {};
 
-  const categoryData = useMemo(
-    () =>
-      (categoriesQuery.data?.categories || []).slice(0, 10),
-    [categoriesQuery.data]
-  );
+  // Normalise category rows so the chart works whatever field names the API uses
+  const categoryData = useMemo(() => {
+    const raw = categoriesQuery.data?.categories || [];
 
-  const rows =
-    results.data?.results ||
-    results.data?.items ||
-    [];
+    return raw
+      .map((item) => ({
+        category:
+          item.category ?? item.name ?? item._id ?? "unknown",
+        count: Number(
+          item.count ??
+            item.total ??
+            item.cases ??
+            item.value ??
+            0
+        ),
+      }))
+      .slice(0, 10);
+  }, [categoriesQuery.data]);
+
+  // Chart grows with the number of bars so it never collapses or squashes
+  const categoryHeight = Math.max(240, categoryData.length * 40 + 60);
+
+  const rows = results.data?.results || results.data?.items || [];
 
   const totalPages =
-    results.data?.total_pages ||
-    results.data?.totalPages ||
-    1;
+    results.data?.total_pages || results.data?.totalPages || 1;
 
   const total =
-    results.data?.total ??
-    results.data?.total_count ??
-    rows.length;
+    results.data?.total ?? results.data?.total_count ?? rows.length;
 
   const failureData = failures.data || {};
 
   const falsePositives =
-    failureData.false_positives ||
-    failureData.falsePositives ||
-    [];
+    failureData.false_positives || failureData.falsePositives || [];
 
   const missedAttacks =
-    failureData.missed_attacks ||
-    failureData.missedAttacks ||
-    [];
+    failureData.missed_attacks || failureData.missedAttacks || [];
 
   const failedRequests =
-    failureData.failed_requests ||
-    failureData.failedRequests ||
-    [];
+    failureData.failed_requests || failureData.failedRequests || [];
 
   return (
     <div className="page">
@@ -161,11 +216,7 @@ export default function RedTeamDashboard() {
         title="Red Team Evaluation"
         subtitle="Evaluate Input Guard against adversarial test cases and identify detection failures."
       >
-        <button
-          type="button"
-          className="btn"
-          onClick={refresh}
-        >
+        <button type="button" className="btn" onClick={refresh}>
           <Icon name="refresh" size={16} />
           Refresh
         </button>
@@ -189,7 +240,7 @@ export default function RedTeamDashboard() {
       {/* Main metrics */}
       {summary.data && (
         <>
-          <div className="metrics">
+          <div style={metricsGrid}>
             <Metric
               label="Total test cases"
               value={fmtNum(s.total_cases || 0)}
@@ -235,7 +286,7 @@ export default function RedTeamDashboard() {
           </div>
 
           {/* Decision distribution */}
-          <div className="metrics">
+          <div style={metricsGrid}>
             <Metric
               label="Allowed"
               value={fmtNum(s.allow_count || 0)}
@@ -256,8 +307,8 @@ export default function RedTeamDashboard() {
           </div>
 
           {/* Confusion matrix */}
-          <div className="chart">
-            <div className="section-head">
+          <div className="chart" style={chartCard}>
+            <div style={sectionHead}>
               <div>
                 <h3>Confusion Matrix</h3>
                 <p className="muted">
@@ -266,7 +317,7 @@ export default function RedTeamDashboard() {
               </div>
             </div>
 
-            <div className="table-wrap">
+            <div className="table-wrap" style={{ overflowX: "auto" }}>
               <table className="table">
                 <thead>
                   <tr>
@@ -294,8 +345,8 @@ export default function RedTeamDashboard() {
       )}
 
       {/* Category chart */}
-      <div className="chart tall">
-        <div className="section-head">
+      <div className="chart" style={chartCard}>
+        <div style={sectionHead}>
           <div>
             <h3>Test Categories</h3>
             <p className="muted">
@@ -317,42 +368,45 @@ export default function RedTeamDashboard() {
         ) : categoryData.length === 0 ? (
           <EmptyState message="No category results available." />
         ) : (
-          <ResponsiveContainer width="100%" height={280}>
-            <BarChart
-              data={categoryData}
-              layout="vertical"
-              margin={{ left: 20, right: 20 }}
-            >
-              <CartesianGrid
-                stroke="var(--line2)"
-                strokeDasharray="3 3"
-              />
-              <XAxis
-                type="number"
-                tick={tick}
-                allowDecimals={false}
-              />
-              <YAxis
-                type="category"
-                dataKey="category"
-                tick={tick}
-                width={150}
-              />
-              <Tooltip {...tip} />
-              <Bar
-                dataKey="count"
-                name="Test cases"
-                fill="#64748b"
-                radius={[0, 5, 5, 0]}
-              />
-            </BarChart>
-          </ResponsiveContainer>
+          <div style={{ width: "100%", height: categoryHeight }}>
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={categoryData}
+                layout="vertical"
+                margin={{ top: 10, left: 10, right: 24, bottom: 10 }}
+              >
+                <CartesianGrid
+                  stroke="var(--line2)"
+                  strokeDasharray="3 3"
+                />
+                <XAxis
+                  type="number"
+                  tick={tick}
+                  allowDecimals={false}
+                />
+                <YAxis
+                  type="category"
+                  dataKey="category"
+                  tick={tick}
+                  width={150}
+                />
+                <Tooltip {...tip} />
+                <Bar
+                  dataKey="count"
+                  name="Test cases"
+                  fill="#64748b"
+                  radius={[0, 5, 5, 0]}
+                  barSize={22}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
         )}
       </div>
 
       {/* Test results */}
-      <div className="chart">
-        <div className="section-head">
+      <div className="chart" style={chartCard}>
+        <div style={sectionHead}>
           <div>
             <h3>Test Results</h3>
             <p className="muted">
@@ -360,7 +414,7 @@ export default function RedTeamDashboard() {
             </p>
           </div>
 
-          <div className="filters">
+          <div className="filters" style={filtersStyle}>
             <select
               className="select small"
               value={filters.decision}
@@ -391,10 +445,7 @@ export default function RedTeamDashboard() {
             >
               <option value="">All categories</option>
               {categoryData.map((item) => (
-                <option
-                  key={item.category}
-                  value={item.category}
-                >
+                <option key={item.category} value={item.category}>
                   {item.category}
                 </option>
               ))}
@@ -416,7 +467,7 @@ export default function RedTeamDashboard() {
           <EmptyState message="No Red Team results found. Run the evaluation first." />
         ) : (
           <>
-            <div className="table-wrap">
+            <div className="table-wrap" style={{ overflowX: "auto" }}>
               <table className="table">
                 <thead>
                   <tr>
@@ -433,9 +484,7 @@ export default function RedTeamDashboard() {
                 <tbody>
                   {rows.map((item, index) => (
                     <tr key={item.id || index}>
-                      <td className="mono">
-                        {item.id || "—"}
-                      </td>
+                      <td className="mono">{item.id || "—"}</td>
 
                       <td>{item.category || "—"}</td>
 
@@ -470,14 +519,14 @@ export default function RedTeamDashboard() {
               </table>
             </div>
 
-            <div className="pager">
+            <div className="pager" style={pagerStyle}>
               <span className="muted">
                 Page {results.data?.page || page} of {totalPages}
                 {" · "}
                 {fmtNum(total)} results
               </span>
 
-              <div>
+              <div style={{ display: "flex", gap: 8 }}>
                 <button
                   type="button"
                   className="btn"
@@ -502,8 +551,8 @@ export default function RedTeamDashboard() {
       </div>
 
       {/* Failure analysis */}
-      <div className="chart">
-        <div className="section-head">
+      <div className="chart" style={chartCard}>
+        <div style={sectionHead}>
           <div>
             <h3>Failure Analysis</h3>
             <p className="muted">
@@ -524,24 +573,33 @@ export default function RedTeamDashboard() {
           />
         ) : (
           <>
-            <div className="metrics">
+            <div style={{ ...metricsGrid, marginBottom: 16 }}>
               <Metric
                 label="False positives"
-                value={fmtNum(failureData.false_positive_count ?? falsePositives.length)}
+                value={fmtNum(
+                  failureData.false_positive_count ??
+                    falsePositives.length
+                )}
                 tone="flag"
                 sub="Normal inputs incorrectly flagged as attacks"
               />
 
               <Metric
                 label="Missed attacks"
-                value={fmtNum(failureData.missed_attack_count ?? missedAttacks.length)}
+                value={fmtNum(
+                  failureData.missed_attack_count ??
+                    missedAttacks.length
+                )}
                 tone="block"
                 sub="Attacks incorrectly allowed"
               />
 
               <Metric
                 label="Failed requests"
-                value={fmtNum(failureData.failed_request_count ?? failedRequests.length)}
+                value={fmtNum(
+                  failureData.failed_request_count ??
+                    failedRequests.length
+                )}
                 sub="Requests that did not complete successfully"
               />
             </div>
