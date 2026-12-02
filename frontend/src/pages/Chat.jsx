@@ -1,3 +1,4 @@
+
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { chatApi } from "../services/chatApi";
@@ -8,20 +9,37 @@ import { ErrorState, Icon, Spinner } from "../components/ui";
 
 const uid = (p) => `${p}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-// Maps a failed send to a notice shown inline in the thread.
 function noticeFor(err) {
   switch (err.code) {
     case "BLOCKED_BY_GUARD":
-      return { tone: "block", title: "Message blocked", text: "Input Guard flagged this message as a likely prompt-injection attempt, so it was not sent to the model. Rephrase it and try again." };
+      return {
+        tone: "block",
+        title: "Message blocked",
+        text: "Input Guard blocked the message or uploaded PDF before it reached the model.",
+      };
     case "OUTPUT_BLOCKED":
-      return { tone: "block", title: "Reply blocked", text: "The model's reply was stopped by the output scanner and not shown. Try asking in a different way." };
+      return {
+        tone: "block",
+        title: "Reply blocked",
+        text: "The model's reply was stopped by the output scanner and not shown.",
+      };
     case "GUARD_UNAVAILABLE":
-      return { tone: "flag", title: "Safety check unavailable", text: "Input Guard didn't respond, so the message wasn't sent. Your text is back in the box. Try again in a moment." };
+      return {
+        tone: "flag",
+        title: "Safety check unavailable",
+        text: "Input Guard didn't respond, so the message wasn't sent. Try again.",
+      };
     case "OUTPUT_GUARD_UNAVAILABLE":
     case "OUTPUT_GUARD_EMPTY":
-      return { tone: "flag", title: "Reply check unavailable", text: "The reply couldn't be verified by the output scanner, so it wasn't shown. Send the message again." };
+      return {
+        tone: "flag",
+        title: "Reply check unavailable",
+        text: "The reply couldn't be verified by the output scanner.",
+      };
     default:
-      if (err.status === 429) return { tone: "flag", title: "Reply in progress", text: err.message };
+      if (err.status === 429) {
+        return { tone: "flag", title: "Reply in progress", text: err.message };
+      }
       return { tone: "error", title: "Message failed", text: err.message };
   }
 }
@@ -39,10 +57,11 @@ export default function Chat() {
 
   const [active, setActive] = useState(null);
   const [messages, setMessages] = useState([]);
-  const [threadState, setThreadState] = useState("idle"); // idle | loading | ready | missing | error
+  const [threadState, setThreadState] = useState("idle");
   const [threadError, setThreadError] = useState("");
 
   const [draft, setDraft] = useState("");
+  const [file, setFile] = useState(null);
   const [sending, setSending] = useState(false);
   const [convOpen, setConvOpen] = useState(false);
 
@@ -76,7 +95,6 @@ export default function Chat() {
     return () => abortRef.current?.abort();
   }, [loadConvos, loadModels]);
 
-  // Load the selected conversation.
   useEffect(() => {
     if (!id) {
       setActive(null);
@@ -84,13 +102,16 @@ export default function Chat() {
       setThreadState("idle");
       return;
     }
+
     if (skipLoadFor.current === id) {
-      skipLoadFor.current = null; // we just created it, local state is already right
+      skipLoadFor.current = null;
       setThreadState("ready");
       return;
     }
+
     let live = true;
     setThreadState("loading");
+
     chatApi
       .getConversation(id)
       .then((d) => {
@@ -102,8 +123,11 @@ export default function Chat() {
       .catch((err) => {
         if (!live) return;
         setThreadError(err.message);
-        setThreadState(err.status === 404 || err.status === 400 ? "missing" : "error");
+        setThreadState(
+          err.status === 404 || err.status === 400 ? "missing" : "error"
+        );
       });
+
     return () => {
       live = false;
     };
@@ -114,58 +138,124 @@ export default function Chat() {
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || sending) return;
+    const selectedFile = file;
+
+    if ((!text && !selectedFile) || sending) return;
 
     const tempId = uid("u");
     const replyId = uid("a");
     const ctrl = new AbortController();
+
     abortRef.current = ctrl;
 
     setSending(true);
     setDraft("");
+    setFile(null);
 
     try {
       let convId = id;
+
       if (!convId) {
-        if (!model) throw Object.assign(new Error("Select a model first."), { status: 400 });
-        const d = await chatApi.createConversation({ model, systemPrompt });
+        if (!model) {
+          throw Object.assign(new Error("Select a model first."), {
+            status: 400,
+          });
+        }
+
+        const d = await chatApi.createConversation({
+          model,
+          systemPrompt,
+        });
+
         convId = d.conversation.id;
         skipLoadFor.current = convId;
         setActive(d.conversation);
         setConvos((c) => [d.conversation, ...c]);
+
         navigate(`/chat/${convId}`, { replace: true });
       }
 
-      setMessages((m) => [...m, { _id: tempId, role: "user", content: text }]);
+      const displayContent = [
+        text,
+        selectedFile ? `📎 ${selectedFile.name}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      setMessages((m) => [
+        ...m,
+        {
+          _id: tempId,
+          role: "user",
+          content: displayContent,
+        },
+      ]);
 
       let reply = "";
+
       await chatApi.sendMessage(convId, text, {
         signal: ctrl.signal,
+        file: selectedFile,
         onDelta: (piece) => {
           reply += piece;
+
           setMessages((m) => {
             const has = m.some((x) => x._id === replyId);
+
             return has
-              ? m.map((x) => (x._id === replyId ? { ...x, content: reply } : x))
-              : [...m, { _id: replyId, role: "assistant", content: reply }];
+              ? m.map((x) =>
+                  x._id === replyId ? { ...x, content: reply } : x
+                )
+              : [
+                  ...m,
+                  {
+                    _id: replyId,
+                    role: "assistant",
+                    content: reply,
+                  },
+                ];
           });
         },
       });
-      loadConvos(); // refresh order and the auto-generated title
-      chatApi.getConversation(convId).then((d) => setActive(d.conversation)).catch(() => {});
+
+      loadConvos();
+
+      chatApi
+        .getConversation(convId)
+        .then((d) => {
+          setActive(d.conversation);
+          setMessages(d.messages);
+        })
+        .catch(() => {});
     } catch (err) {
       if (err.name === "AbortError") {
-        addNotice({ tone: "muted", title: "Stopped", text: "You stopped this reply." });
+        addNotice({
+          tone: "muted",
+          title: "Stopped",
+          text: "You stopped this reply.",
+        });
       } else if (err.code === "BLOCKED_BY_GUARD") {
-        // The backend keeps blocked messages in history, so keep it visible and mark it.
-        setMessages((m) => m.map((x) => (x._id === tempId ? { ...x, blocked: true } : x)));
+        setMessages((m) =>
+          m.map((x) =>
+            x._id === tempId ? { ...x, blocked: true } : x
+          )
+        );
+
         addNotice(noticeFor(err));
       } else {
-        const unsent = err.code === "GUARD_UNAVAILABLE" || err.status === 400 || err.status === 429;
+        const unsent =
+          err.code === "GUARD_UNAVAILABLE" ||
+          err.status === 400 ||
+          err.status === 413 ||
+          err.status === 422 ||
+          err.status === 429;
+
         if (unsent) {
           setMessages((m) => m.filter((x) => x._id !== tempId));
           setDraft(text);
+          setFile(selectedFile);
         }
+
         addNotice(noticeFor(err));
       }
     } finally {
@@ -176,27 +266,50 @@ export default function Chat() {
 
   const rename = async (c, title) => {
     try {
-      const d = await chatApi.renameConversation(c.id, title, c.systemPrompt || "");
-      setConvos((list) => list.map((x) => (x.id === c.id ? d.conversation : x)));
+      const d = await chatApi.renameConversation(
+        c.id,
+        title,
+        c.systemPrompt || ""
+      );
+
+      setConvos((list) =>
+        list.map((x) => (x.id === c.id ? d.conversation : x))
+      );
+
       if (active?.id === c.id) setActive(d.conversation);
     } catch (err) {
-      addNotice({ tone: "error", title: "Rename failed", text: err.message });
+      addNotice({
+        tone: "error",
+        title: "Rename failed",
+        text: err.message,
+      });
     }
   };
 
   const remove = async (c) => {
-    if (!window.confirm(`Delete "${c.title}"? This removes all of its messages.`)) return;
+    if (!window.confirm(`Delete "${c.title}"? This removes all of its messages.`)) {
+      return;
+    }
+
     try {
       await chatApi.deleteConversation(c.id);
+
       setConvos((list) => list.filter((x) => x.id !== c.id));
+
       if (id === c.id) navigate("/chat");
     } catch (err) {
-      addNotice({ tone: "error", title: "Delete failed", text: err.message });
+      addNotice({
+        tone: "error",
+        title: "Delete failed",
+        text: err.message,
+      });
     }
   };
 
   const newChat = () => {
     setConvOpen(false);
+    setFile(null);
+    setDraft("");
     navigate("/chat");
   };
 
@@ -205,56 +318,113 @@ export default function Chat() {
 
   return (
     <div className="chat">
-      <div className={"scrim" + (convOpen ? " on" : "")} onClick={() => setConvOpen(false)} />
+      <div
+        className={"scrim" + (convOpen ? " on" : "")}
+        onClick={() => setConvOpen(false)}
+      />
+
       <aside className={"convos-panel" + (convOpen ? " open" : "")}>
         <ConversationList
-          conversations={convos} state={convosState} activeId={id} busy={sending}
-          onNew={newChat} onRename={rename} onDelete={remove}
-          onNavigate={() => setConvOpen(false)} onRetry={loadConvos}
+          conversations={convos}
+          state={convosState}
+          activeId={id}
+          busy={sending}
+          onNew={newChat}
+          onRename={rename}
+          onDelete={remove}
+          onNavigate={() => setConvOpen(false)}
+          onRetry={loadConvos}
         />
       </aside>
 
       <section className="thread">
         <header className="thread-head">
-          <button className="icon-btn only-mobile" onClick={() => setConvOpen(true)} aria-label="Show conversations">
+          <button
+            className="icon-btn only-mobile"
+            onClick={() => setConvOpen(true)}
+            aria-label="Show conversations"
+          >
             <Icon name="panel" />
           </button>
+
           <h1>{active ? active.title : "New chat"}</h1>
+
           {active ? (
             <span className="chip mono">{active.model}</span>
           ) : (
             <select
-              className="select" value={model} onChange={(e) => setModel(e.target.value)}
-              disabled={sending || models.length === 0} aria-label="Model"
+              className="select"
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              disabled={sending || models.length === 0}
+              aria-label="Model"
             >
               {models.length === 0 && <option value="">No models</option>}
-              {models.map((m) => <option key={m} value={m}>{m}</option>)}
+              {models.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
             </select>
           )}
         </header>
 
-        {threadState === "loading" && <div className="thread-center"><Spinner size={24} /></div>}
-        {threadState === "missing" && (
+        {threadState === "loading" && (
           <div className="thread-center">
-            <ErrorState title="Conversation not found" message={threadError} onRetry={() => navigate("/chat")} />
+            <Spinner size={24} />
           </div>
         )}
-        {threadState === "error" && (
-          <div className="thread-center"><ErrorState message={threadError} onRetry={() => navigate(0)} /></div>
+
+        {threadState === "missing" && (
+          <div className="thread-center">
+            <ErrorState
+              title="Conversation not found"
+              message={threadError}
+              onRetry={() => navigate("/chat")}
+            />
+          </div>
         )}
 
-        {(threadState === "idle" || threadState === "ready") && (
-          fresh && messages.length === 0 ? (
+        {threadState === "error" && (
+          <div className="thread-center">
+            <ErrorState
+              message={threadError}
+              onRetry={() => navigate(0)}
+            />
+          </div>
+        )}
+
+        {(threadState === "idle" || threadState === "ready") &&
+          (fresh && messages.length === 0 ? (
             <div className="thread-center">
               <div className="welcome">
                 <h2>What do you want to work on?</h2>
-                <p className="muted">Pick a model above, then write your first message. Each conversation is tied to the model you start it with.</p>
-                {modelsError && <ErrorState title="Couldn't load models" message={modelsError} onRetry={loadModels} />}
-                {noModels && <p className="form-error">No Ollama models are installed. Pull one with <code>ollama pull</code> and reload.</p>}
+                <p className="muted">
+                  Pick a model above, then write your first message. Each
+                  conversation is tied to the model you start it with.
+                </p>
+
+                {modelsError && (
+                  <ErrorState
+                    title="Couldn't load models"
+                    message={modelsError}
+                    onRetry={loadModels}
+                  />
+                )}
+
+                {noModels && (
+                  <p className="form-error">
+                    No Ollama models are installed. Pull one with{" "}
+                    <code>ollama pull</code> and reload.
+                  </p>
+                )}
+
                 <details className="sys">
                   <summary>System prompt (optional)</summary>
                   <textarea
-                    value={systemPrompt} maxLength={2000} rows={4}
+                    value={systemPrompt}
+                    maxLength={2000}
+                    rows={4}
                     onChange={(e) => setSystemPrompt(e.target.value)}
                     placeholder="Instructions that apply to the whole conversation"
                   />
@@ -263,13 +433,22 @@ export default function Chat() {
             </div>
           ) : (
             <MessageList messages={messages} sending={sending} />
-          )
-        )}
+          ))}
 
         <Composer
-          value={draft} onChange={setDraft} onSend={send} onStop={() => abortRef.current?.abort()}
+          value={draft}
+          onChange={setDraft}
+          onSend={send}
+          onStop={() => abortRef.current?.abort()}
           sending={sending}
-          disabled={threadState === "loading" || threadState === "missing" || threadState === "error" || (fresh && !model)}
+          disabled={
+            threadState === "loading" ||
+            threadState === "missing" ||
+            threadState === "error" ||
+            (fresh && !model)
+          }
+          file={file}
+          onFileChange={setFile}
         />
       </section>
     </div>
